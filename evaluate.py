@@ -263,7 +263,11 @@ def main():
                         help="путь к чекпоинту (.pth)")
     parser.add_argument("--tokenizer", default="data_cache/tokenizer.json")
     parser.add_argument("--stage", type=int, default=1, choices=[1, 2, 3],
-                        help="на каком datasets-наборе оценивать (1=im2latex test)")
+                        help="на каком datasets-наборе оценивать. "
+                             "1=combined (unimer+synthetic test mix через MultiBucket, "
+                             "пропорция = dataset_weights_stage1). "
+                             "2=optional fine-tune (unimer+synthetic val). "
+                             "3=handwritten val.")
     parser.add_argument("--limit-batches", type=int, default=None)
     parser.add_argument("--greedy", action="store_true",
                         help="только greedy decode (быстро, для регулярных оценок)")
@@ -322,14 +326,18 @@ def main():
     if "val_loss" in state:
         print(f"  train val_loss={state['val_loss']:.4f} val_acc={state.get('val_acc', 0):.3f}")
 
-    # Test loader. Для stage 1 build_multi_dataloaders возвращает test_loader,
-    # для stage 2/3 — None, тогда оцениваем на val.
+    # Test loader. Для stage 1 build_multi_dataloaders возвращает test_loader
+    # (mixed unimer+synthetic test split через MultiBucketBatchSampler с весами
+    # dataset_weights_stage1). Для stage 2/3 — None, тогда оцениваем на val.
     _, val_loader, test_loader = build_multi_dataloaders(
         config, tokenizer, stage=args.stage,
     )
     loader = test_loader if test_loader is not None else val_loader
     split_name = "test" if test_loader is not None else "val"
     print(f"Evaluating on {split_name} split: {len(loader)} batches")
+    if args.stage == 1 and test_loader is not None:
+        print(f"  test mix: {config.datasets_stage1} "
+              f"weights={config.dataset_weights_stage1}")
 
     # Decode mode label для логов.
     if args.compare_greedy:

@@ -1,36 +1,17 @@
-"""Прогон обученной модели + вертикально-стэковая визуализация.
-
-Для каждого сэмпла рисуется 4-строчный коллаж (одна колонка на всю ширину):
-  ┌─────────────────────────────────────────┐
-  │ GT (LaTeX code)                          │
-  ├─────────────────────────────────────────┤
-  │ Original image (input)                   │
-  ├─────────────────────────────────────────┤
-  │ PRED (LaTeX code)                        │
-  ├─────────────────────────────────────────┤
-  │ Rendered PRED                            │
-  └─────────────────────────────────────────┘
-
-Картинки получают полную ширину фигуры, ширина и высота фигуры подбираются
-динамически под реальные пропорции изображений (формулы im2latex часто 128×2500
-— нужна широкая figure чтобы текст был читаемым).
-
-Это даёт сравнить модель **визуально**: даже если PRED отличается от GT
-буквально (другой порядок токенов, лишние пробелы), отрендеренный PNG может
-выглядеть идентично — модель «правильна семантически».
-
-Рендер PRED через pdflatex (требует TeX Live / MiKTeX в PATH). Если LaTeX
-от нейронки битый — в правом нижнем углу пишется "[render failed]".
-
+"""
 Использование:
-    # Случайные сэмплы из кэша im2latex (с GT для сравнения):
+    # Случайные сэмплы из кэша unimer (с GT для сравнения):
     python predict.py --checkpoint checkpoints/best_pretrain.pth --mode cached --n 10
 
-    # Из synthetic:
-    python predict.py --checkpoint ... --mode cached --dataset synthetic --n 10
+    # Из synthetic (теперь имеет validate/test splits):
+    python predict.py --checkpoint ... --mode cached --dataset synthetic --split test --n 10
 
     # Свои PNG (без GT — только PRED + rendered):
     python predict.py --checkpoint ... --mode folder --input test_lines/
+
+Формат pred — md+LaTeX lite (plain text + $..$ inline + $$..$$ display, c кириллицей).
+Рендер через xelatex+fontspec+preview (как в generate_synthetic.py): без обёртки в
+\\[...\\], pred вставляется as-is, страница ровно по контенту через preview+tightpage.
 """
 
 from __future__ import annotations
@@ -69,39 +50,53 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 # ──────────────────────────────────────────────────────────────────────────────
 # LaTeX rendering для PRED
 # ──────────────────────────────────────────────────────────────────────────────
+#
+# Pred приходит в md+LaTeX lite формате: plain text (с кириллицей) + $..$ inline
+# + $$..$$ display. Поэтому НЕ оборачиваем в \[...\] — pred вставляется as-is.
+#
+# Двигатель — xelatex+fontspec+preview+tightpage (как в generate_synthetic.py).
+# Зачем именно xelatex:
+#   - fontspec для кириллицы (pdflatex требует T2A+babel, но при наличии в тексте
+#     LaTeX-команд тоже непредсказуем)
+#   - preview+tightpage → страница ровно по контенту (нет тратты pdf2image
+#     на 6.7M пустых пикселей старой 55×10cm бумаги)
+# Дефолтный шрифт — CMU Serif (Computer Modern Unicode, имеет кириллицу +
+# хорошо выглядит для математики, который остаётся CM по дефолту).
 
-# Используем \[ ... \] (display math) вместо $...$: безопаснее, не ломается на
-# одиночных $ или % в формулах. amsmath/amssymb/amsfonts — на случай редких
-# команд из im2latex (\widetilde, \rm, \lbrace и т.п.).
-_RENDER_DOC_PREFIX = r"""\documentclass[12pt]{article}
-\usepackage[utf8]{inputenc}
+_RENDER_DOC = r"""\documentclass[12pt]{article}
 \usepackage{amsmath,amssymb,amsthm,amsfonts}
-\usepackage{geometry}
-\geometry{paperwidth=55cm,paperheight=10cm,left=0.5cm,right=0.5cm,top=0.5cm,bottom=0.5cm}
-\pagestyle{empty}
-\parindent=0pt
+\usepackage{fontspec}
+\setmainfont{CMU Serif}
+\usepackage{varwidth}
+\usepackage[active,tightpage]{preview}
+\setlength{\PreviewBorder}{4pt}
+\newenvironment{snippet}{\begin{varwidth}{30cm}}{\end{varwidth}}
+\PreviewEnvironment{snippet}
 \begin{document}
-\noindent \["""
-
-_RENDER_DOC_SUFFIX = r"""\]
+\begin{snippet}%s\end{snippet}
 \end{document}
 """
 
 
-def _check_pdflatex() -> bool:
+def _check_xelatex() -> bool:
     try:
-        subprocess.run(["pdflatex", "--version"], capture_output=True, timeout=5)
+        subprocess.run(["xelatex", "--version"], capture_output=True, timeout=5)
         return True
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
 
 def render_latex_formula(formula: str, dpi: int = 200) -> np.ndarray | None:
-    """Рендерит LaTeX-формулу в grayscale uint8 image через pdflatex + pdf2image.
-    Возвращает None если рендер не удался — нормально для битого LaTeX от нейронки."""
+    """Рендерит pred (md+LaTeX lite) в grayscale uint8 image через xelatex.
+
+    Pred вставляется as-is — $$..$$ / $..$ / кириллица обрабатываются нативно.
+    Возвращает None если рендер не удался (битый LaTeX от модели — нормально
+    на ранних эпохах).
+    """
     if not _HAS_PDF2IMAGE:
         return None
-    doc = _RENDER_DOC_PREFIX + formula + _RENDER_DOC_SUFFIX
+    # %s — не str.format(), чтобы не экранировать { } в pred (LaTeX полон ими).
+    doc = _RENDER_DOC % formula
     with tempfile.TemporaryDirectory() as tmpdir:
         tex_path = os.path.join(tmpdir, "f.tex")
         pdf_path = os.path.join(tmpdir, "f.pdf")
@@ -109,8 +104,8 @@ def render_latex_formula(formula: str, dpi: int = 200) -> np.ndarray | None:
             fh.write(doc)
         try:
             result = subprocess.run(
-                ["pdflatex", "-interaction=nonstopmode", "-output-directory", tmpdir, tex_path],
-                capture_output=True, timeout=30,
+                ["xelatex", "-interaction=nonstopmode", "-output-directory", tmpdir, tex_path],
+                capture_output=True, timeout=10,
             )
         except subprocess.TimeoutExpired:
             return None
@@ -163,7 +158,8 @@ def _load_cached(dataset_name: str, split: str, config, n: int,
         )
     with manifest_path.open(encoding="utf-8") as f:
         entries = json.load(f)
-    # У synthetic нет splits (всё в train). Для im2latex есть train/validate/test.
+    # У всех текущих датасетов (unimer, synthetic, handwritten) есть train/validate/test
+    # splits. synthetic получает split детерминированно через hash(fname) в prepare_data.py.
     filtered = [e for e in entries if e.get("split", "train") == split]
     if not filtered:
         available = sorted({e.get("split", "train") for e in entries})
@@ -214,6 +210,18 @@ def _tensor_to_displayable(tensor: torch.Tensor) -> np.ndarray:
     return img * 0.5 + 0.5
 
 
+def _escape_for_mpl(text: str) -> str:
+    r"""Escape `$` → `\$` чтобы matplotlib не парсил pred как math expression.
+
+    parse_math=False НЕ работает с wrap=True: matplotlib зовёт
+    cbook.is_math_text(text) при подсчёте ширины обёрнутых строк, и эта функция
+    игнорирует parse_math setting. Единственный надёжный способ — escape `$`
+    в самом тексте. `\$` в matplotlib интерпретируется как literal dollar и
+    не триггерит mathtext parser.
+    """
+    return text.replace("$", r"\$")
+
+
 def _show_image_ax(ax, img: np.ndarray | None, title: str,
                    fail_text: str = "[нет картинки]") -> None:
     if img is not None:
@@ -221,7 +229,8 @@ def _show_image_ax(ax, img: np.ndarray | None, title: str,
         vmax = 255 if img.dtype == np.uint8 else 1.0
         ax.imshow(img, cmap="gray", aspect="auto", vmin=0, vmax=vmax)
     else:
-        ax.text(0.5, 0.5, fail_text, ha="center", va="center",
+        ax.text(0.5, 0.5, _escape_for_mpl(fail_text),
+                ha="center", va="center",
                 fontsize=11, family="monospace", color="gray",
                 transform=ax.transAxes)
     ax.set_title(title, fontsize=9, family="monospace", loc="left")
@@ -229,11 +238,16 @@ def _show_image_ax(ax, img: np.ndarray | None, title: str,
 
 
 def _show_text_ax(ax, text: str, title: str) -> None:
-    """Длинный LaTeX-текст без рендера — для GT/PRED заголовков."""
+    """Длинный LaTeX-текст без рендера — для GT/PRED заголовков.
+
+    Pred/GT содержит $..$ inline и $$..$$ display math. Без escape matplotlib
+    mathtext_parser падает на них с ParseException ("Expected end of text,
+    found '$'"). См. _escape_for_mpl.
+    """
     ax.set_title(title, fontsize=9, family="monospace", loc="left")
     ax.axis("off")
     # wrap=True переносит длинные формулы по словам автоматически.
-    ax.text(0.0, 1.0, text, ha="left", va="top",
+    ax.text(0.0, 1.0, _escape_for_mpl(text), ha="left", va="top",
             fontsize=8, family="monospace", wrap=True,
             transform=ax.transAxes)
 
@@ -345,13 +359,17 @@ def main():
     parser.add_argument("--input", default="test_lines",
                         help="Папка с PNG (для --mode folder)")
     parser.add_argument("--dataset", choices=["im2latex", "synthetic", "handwritten", "unimer"],
-                        default="im2latex",
-                        help="Из какого кэша брать (для --mode cached)")
+                        default="unimer",
+                        help="Из какого кэша брать (для --mode cached). "
+                             "Default 'unimer' — основной datasets_stage1. "
+                             "im2latex оставлен как legacy fallback.")
     parser.add_argument("--split", choices=["train", "validate", "test"], default="test",
-                        help="Какой split брать из кэша. Default 'validate' — те же "
-                             "примеры что видит val_em во время обучения, можно сверять. "
-                             "'test' — финальный held-out. 'train' — для отладки "
-                             "«модель запомнила?». У synthetic есть только 'train'.")
+                        help="Какой split брать из кэша. Default 'test' — финальный "
+                             "held-out (для unimer ≈17k, для synthetic ≈10k). "
+                             "'validate' — те же примеры что видит val_em во время "
+                             "обучения, можно сверять. 'train' — для отладки "
+                             "«модель запомнила?». Все 3 датасета (unimer, synthetic, "
+                             "handwritten) имеют все три splits.")
     parser.add_argument("--decoder", choices=["greedy", "beam"], default="beam",
                         help="Decoder для генерации PRED. beam: лучше качество "
                              "(использует beam_size из config), greedy: быстрее в ~5×. "
@@ -370,10 +388,12 @@ def main():
                         help="Override config.max_width (для слабого железа)")
     args = parser.parse_args()
 
-    # Проверяем pdflatex заранее — без него правая нижняя ячейка будет всегда пустой.
-    if not _check_pdflatex():
-        print("WARNING: pdflatex не найден в PATH — PRED не будет рендериться. "
-              "Установи TeX Live / MiKTeX чтобы получить визуальное сравнение.")
+    # Проверяем xelatex заранее — без него правая нижняя ячейка будет всегда пустой.
+    # xelatex (а не pdflatex) нужен потому что pred содержит кириллицу + LaTeX в
+    # md+lite формате; xelatex+fontspec обрабатывает оба нативно.
+    if not _check_xelatex():
+        print("WARNING: xelatex не найден в PATH — PRED не будет рендериться. "
+              "Установи TeX Live / MiKTeX (xelatex включён по дефолту в обоих).")
     if not _HAS_PDF2IMAGE:
         print("WARNING: pdf2image не установлен — PRED не будет рендериться. "
               "pip install pdf2image (требует poppler).")

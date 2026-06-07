@@ -8,38 +8,39 @@ class Config:
     device: str = "cuda"
 
     # ===== Model Architecture =====
-    d_model: int = 256
-    nhead: int = 8
-    num_encoder_layers: int = 4
-    num_decoder_layers: int = 4
-    dim_feedforward: int = 1024
-    dropout: float = 0.235
+    d_model: int = 512 # prev - 256
+    nhead: int = 16 # prev - 8 (head_dim = d_model/nhead = 32 для обоих профилей)
+    num_encoder_layers: int = 8 # prev - 4
+    num_decoder_layers: int = 8 # prev - 4
+    dim_feedforward: int = 2048 # prev - 1024
+    dropout: float = 0.12
     max_seq_len: int = 1024         # верхний предел для PE encoder'а (mem_len = max_width/4)
     use_rope: bool = True           # RoPE в декодере вместо learnable PE
 
     # ===== CNN Backbone =====
-    cnn_channels: tuple = (32, 64, 128, 256)
+    cnn_channels: tuple = (64, 128, 256, 512) # prev - (32,64,128,256) — удвоено под d_model=512
     target_height: int = 128
     max_width: int = 2800
 
     # ===== Training =====
-    batch_size: int = 12            # снижено с 16 → запас VRAM на широкие картинки
-    val_batch_size: int = 24        # потолок для greedy decode: выше throughput падает
-                                    # (kernel launch overhead растёт быстрее GPU utilization).
-                                    # На validate'е нет градиентов, VRAM ~15% на 5090.
-                                    # На ноуте при OOM — переопределить через --val-batch-size.
-    grad_accum_steps: int = 2       # effective bs = 24 (lr=1e-3 валидирован при bs=32, разница 25% — терпимо)
-    grad_clip_norm: float = 0.46
-    learning_rate: float = 9.6e-05
-    weight_decay: float = 0.00052
-    label_smoothing: float = 0.00117    # CE label smoothing; 0.05–0.1 — типично для seq2seq
-    epochs_pretrain: int = 40       # этап 1: формулы (im2latex)
-    epochs_mixed: int = 40          # этап 2: формулы + синтетика
+    batch_size: int = 8
+    val_batch_size: int = 12        # потолок для greedy decode: выше throughput падает
+
+
+    grad_accum_steps: int = 4       # effective bs = 24 (lr=1e-3 валидирован при bs=32, разница 25% — терпимо)
+    grad_clip_norm: float = 0.7 # prev - 0.7; важно для стабильности при сильных augmentations и широких картинках 
+    learning_rate: float = 5e-05 # prev 1.2e-4 → катастрофа (val_em 0.55→0.10→0.00). 3e-5 проверенно стабилен (val_em 0.62 на ep1)
+    weight_decay: float = 0.00052 # prev - 0.00052
+    label_smoothing: float = 0.1    # prev - 0.00117
+    epochs_pretrain: int = 10       # prev - 20
+    epochs_mixed: int = 20          # этап 2: unimer + synthetic (было 40 — пересмотрено под budget)
     epochs_finetune: int = 20       # этап 3: свой датасет (с replay synthetic)
-    warmup_steps: int = 12000
-    patience: int = 8               # early stopping (20% от epochs_pretrain)
+    warmup_steps: int = 45000    # ~1 эпоха на combined stage 1.
+                                 # Steps/epoch = train_batches/grad_accum_steps ≈ 183k/4 ≈ 46k
+                                 # (на unimer 956k + synthetic 466k через MultiBucket 50/50).
+    patience: int = 2               # early stopping (20% от epochs_pretrain)
     seed: int = 42                  # фиксированный seed (None = random)
-    n_em_batches: int = 50           # сколько val-батчей идёт в EM-метрику.
+    n_em_batches: int = 200           # сколько val-батчей идёт в EM-метрику.
                                      # При val_batch_size=96 это ~1920 примеров,
                                      # достаточно для стабильной оценки EM.
                                      # Если меняешь val_batch_size — пересчитай так,
@@ -67,10 +68,21 @@ class Config:
     prefetch_factor: int = 4
 
     # ===== Datasets =====
-    datasets_stage1: list = field(default_factory=lambda: ["im2latex"])
-    datasets_stage2: list = field(default_factory=lambda: ["im2latex", "synthetic"])
+    # Stage 1 — основная стадия обучения. Объединили unimer + synthetic в одну
+    # стадию (2026-05-31): отдельный pretrain на чистом unimer не нужен, т.к.
+    # joint vocab уже фиксирован, оба датасета в одном формате (markdown+LaTeX
+    # lite), bucketing держит длинные/короткие в отдельных батчах, augmentation
+    # одинакова. Это убирает ~50ч stage 2 train + один tune (~70ч).
+    datasets_stage1: list = field(default_factory=lambda: ["unimer", "synthetic"])
+    dataset_weights_stage1: dict = field(
+        default_factory=lambda: {"unimer": 0.5, "synthetic": 0.5}
+    )
+    # Stage 2 — опциональный fine-tune. Оставлен для редких случаев (например,
+    # дополнительный проход только на synthetic если выявится специфический
+    # failure mode). По умолчанию НЕ используется.
+    datasets_stage2: list = field(default_factory=lambda: ["unimer", "synthetic"])
     dataset_weights_stage2: dict = field(
-        default_factory=lambda: {"im2latex": 0.5, "synthetic": 0.5}
+        default_factory=lambda: {"unimer": 0.7, "synthetic": 0.3}
     )
     # Стадия 3: handwritten + replay synthetic против catastrophic forgetting
     dataset_weights_stage3: dict = field(
@@ -78,23 +90,64 @@ class Config:
     )
 
     # ===== Dataset Quality =====
-    synthetic_count: int = 40_000           # целевое число изображений
+    synthetic_count: int = 500000           # целевое число изображений
+    # Split ratios для synthetic: совпадают с UniMER (validate≈2.95%, test≈1.74%).
+    # Назначение split-а делается дет-но в prepare_data.py через hash(fname) — это
+    # гарантирует что одни и те же файлы остаются в одном split при append/regen.
+    synthetic_val_ratio: float = 0.03       # ~3% → ~15k validate при 500k
+    synthetic_test_ratio: float = 0.02      # ~2% → ~10k test при 500k
     latex_templates_count: int = 500        # кол-во уникальных LaTeX-шаблонов
     synthetic_fonts_count: int = 4          # сколько шрифтов выбрать из доступных
-    synthetic_font_sizes: list = field(default_factory=lambda: [10, 11, 12, 14])  # pt
+    synthetic_font_sizes: list = field(default_factory=lambda: [12, 14, 16])  # printed pt
+                                                                              # 10-11pt убраны: при текущем DPI дают <70px высоты,
+                                                                              # upscale ~2× в preprocess размывает штрихи
 
-    # Шаблоны выбираются равновероятно из общего пула (80 шт.).
-    # Естественное распределение: text≈25%, formula≈36%, mixed≈29%, long≈22%.
-    # synthetic_template_weights — опциональные веса по категориям (None = равномерно)
-    # Для увеличения доли длинных примеров — поднять synthetic_template_weights["long"].
-    # Например {"long": 2.0, ...} даёт вдвое больше длинных шаблонов.
+    # 8 категорий шаблонов в generate_synthetic.py (≥200 шт.). Веса задают
+    # вероятность выбора категории при генерации. Целевое распределение:
+    # ~50% текст-доминирующего, ~30% mixed, ~20% formula-only — близко к
+    # реальному распределению в рукописных конспектах.
     synthetic_template_weights: dict = field(
-        default_factory=lambda: {"text": 1.0, "formula": 1.0, "mixed": 1.0, "long": 1.0}
+        default_factory=lambda: {
+            "text_short":    1.0,
+            "text_long":     1.5,
+            "mixed_inline":  1.8,
+            "mixed_display": 1.0,
+            "formula_short": 0.7,
+            "formula_long":  0.5,
+            "enumeration":   0.6,
+            "problem":       1.0,
+        }
     )
 
-    synthetic_dpi: int = 200                # разрешение рендера (DPI)
+    synthetic_dpi: int = 280                # DPI рендера. 280 чтобы рендер выходил
+                                            # ~120-140 px высотой при 16pt — совпадает с
+                                            # target_height=128, минимальный upscale в preprocess.
+                                            # На dpi=200 (старое) тонкие шрифты теряли штрихи
+                                            # при upscale 1.7-2× через INTER_LINEAR.
     synthetic_min_chars: int = 8            # пропускать контент короче N символов
     synthetic_max_attempts_ratio: int = 6   # max попыток рендера = count × коэффициент
+
+    # ===== Handwritten-style synthetic (xelatex + fontspec) =====
+    synthetic_use_xelatex: bool = True              # True: xelatex+fontspec (рукописные TTF/OTF)
+                                                    # False: pdflatex (legacy, только printed fonts)
+    synthetic_handwritten_dir: str = "fonts/handwritten"
+    synthetic_handwritten_ratio: float = 0.6        # доля рендеров с рукописным шрифтом (vs printed)
+    synthetic_font_sizes_hw: list = field(default_factory=lambda: [14, 16, 18, 20])  # рукописное крупнее:
+                                            # тонкие шрифты (Shlapak, Nicoletta) на 11-12pt дают
+                                            # под-пиксельные штрихи которые исчезают после preprocess.
+    synthetic_letterspace_range: tuple = (-3.0, 8.0)   # LetterSpace в % от em (per-document random)
+    synthetic_rotation_range: tuple = (0.0, 0.0)        # ВЫКЛ — geometric variation идёт через
+                                                        # train-time shear, который безопасно работает
+                                                        # на любом кадре. Зашивать поворот в картинку
+                                                        # = per-image-once вариативность, что хуже
+                                                        # чем per-epoch shear.
+    synthetic_use_calt: bool = True                  # включать +calt если шрифт поддерживает
+    synthetic_use_stylistic_sets: bool = True        # рандомно включать ss01..ss20 если есть
+    synthetic_math_as_text: bool = True              # mathastext: буквы/цифры/греческие внутри
+                                                     # $...$ рендерятся handwritten шрифтом.
+                                                     # \int, \sum, \frac, \sqrt и т.п. остаются
+                                                     # Computer Modern. Применяется ТОЛЬКО когда
+                                                     # выбран handwritten шрифт.
 
     # ===== Augmentations =====
     # Per-dataset elastic factor: умножается на elastic_p из расписания.
@@ -127,22 +180,29 @@ class Config:
 
     # Базовые probability augmentations (умножаются на strength curriculum).
     # При strength=0 ничего не применяется; при strength=1 — полная сила.
-    aug_dilate_erode_prob: float = 0.4      # утолщение/утончение штрихов
-    aug_noise_prob: float = 0.3             # gaussian noise
+
+    aug_dilate_erode_prob: float = 0.25      # утолщение/утончение штрихов (было 0.4)
+    aug_noise_prob: float = 0.4             # gaussian noise (было 0.3)
     aug_noise_sigma: float = 8.0            # stddev шума
-    aug_blur_prob: float = 0.3              # gaussian blur (имитация расфокуса)
-    aug_brightness_prob: float = 0.3        # яркость/контраст
-    aug_brightness_limit: float = 0.2       # ± relative
-    aug_contrast_limit: float = 0.2         # ± relative
-    aug_affine_prob: float = 0.3            # маленький поворот + scale
-    aug_affine_rotate_deg: float = 2.0      # ± degrees
-    aug_affine_scale_pct: float = 0.05      # ± relative (0.95-1.05)
+    aug_blur_prob: float = 0.3              # gaussian blur (было 0.3)
+    aug_brightness_prob: float = 0.4        # яркость/контраст (было 0.3)
+    aug_brightness_limit: float = 0.15       # ± relative 0.15
+    aug_contrast_limit: float = 0.15         # ± relative 0.15
+    aug_affine_prob: float = 0.3            # вероятность scale-down + shear
+    aug_affine_rotate_deg: float = 0.0      # БЕЗ rotation: для канваса 128×2800
+                                            # поворот 2° даёт 49px вертикального сдвига →
+                                            # клипует углы. Нельзя без потери контента.
+    aug_affine_shear_deg: float = 5.0       # SHEAR-X вместо rotation: горизонтальный сдвиг
+                                            # 128×tan(5°)=11px (vs rotation 49px). Безопасно
+                                            # для длинных формул, визуально ≈ поворот страницы.
+    aug_affine_scale_range: tuple = (0.93, 1.0)   # SHRINK-ONLY: только уменьшение, без растяжения
 
     # Расписание elastic: list[(доля_эпох_стадии, p, alpha, sigma)]
     # доля от 0.0 до 1.0 — относительно числа эпох текущей стадии
     elastic_schedule_stage1: list = field(default_factory=lambda: [
-        (0.33, 0.0,  0, 0),     # warmup: elastic выключен, учим чистую структуру
-        (1.00, 0.2,  8, 4),     # introduce: mild
+        (1.00, 0.2,  8, 4),     # mild elastic с эпохи 1, константой (× factor 0.4 для unimer).
+                                # Раньше первые 33% эпох elastic был off — но это вводило сдвиг
+                                # распределения после сходимости на чистом и роняло val. См. get_augment_strength.
     ])
     elastic_schedule_stage2: list = field(default_factory=lambda: [
         (1.00, 0.5, 20, 5),     # full strength throughout — synthetic получает 1.0×, im2latex 0.4×
@@ -155,10 +215,7 @@ class Config:
     # Постепенное расширение допустимой длины формул (только stage 1)
     # list[(доля_эпох_стадии, max_tokens)]
     length_curriculum_stage1: list = field(default_factory=lambda: [
-        (0.15, 200),    # первые 20% эпох — формулы до 200 токенов
-        (0.30, 280),
-        (0.55, 350),
-        (1.00, 512),
+        (1.0, 512), # prev (0.05, 200), (0.10, 280), (0.20, 350), (1.00, 512)
     ])
 
     # ===== Tokenizer =====
@@ -228,11 +285,11 @@ _PROFILES: dict[str, dict[str, Any]] = {
         "num_decoder_layers": 8,
         "dim_feedforward": 2048,
         "max_seq_len": 1024,
-        "batch_size": 32,
+        "batch_size": 8, # 32
         "grad_accum_steps": 2,          # effective bs = 64
-        "num_workers": 14,              # 16 vCPU выделенного сервера: 14 воркеров + 2 для main/sys
+        "num_workers": 6,              # 16 vCPU выделенного сервера: 14 воркеров + 2 для main/sys
         "amp_dtype": "bfloat16",
-        "target_height": 160,           # больше пикселей → лучше мелкие индексы
+        "target_height": 128,           # больше пикселей → лучше мелкие индексы
         "max_width": 2800,              # 32GB позволяет держать тот же max_width что и 4060
         "cnn_channels": (64, 128, 256, 512),
         "synthetic_count": 150_000,

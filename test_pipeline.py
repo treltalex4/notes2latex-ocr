@@ -9,9 +9,10 @@
 Что НЕ показывает: LaTeX-подписи, чтобы не загромождать кадр.
 
 Использование:
-    python test_pipeline.py                         # все три датасета по 10
+    python test_pipeline.py                         # все датасеты по 10
     python test_pipeline.py --n 5                   # 5 на датасет
     python test_pipeline.py --skip handwritten      # пропустить датасет
+    python test_pipeline.py --skip im2latex synthetic handwritten   # только unimer
 """
 
 from __future__ import annotations
@@ -70,6 +71,16 @@ def _handwritten_samples(config, n: int, seed: int) -> list[Path]:
     return rng.sample(files, min(n, len(files)))
 
 
+def _unimer_samples(config, n: int, seed: int) -> list[Path]:
+    """Берёт N случайных PNG из data_raw/unimer/images/."""
+    images_dir = Path(config.data_dir) / "unimer" / "images"
+    if not images_dir.exists():
+        return []
+    files = [p for p in images_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS]
+    rng = random.Random(seed)
+    return rng.sample(files, min(n, len(files)))
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Обработка одного сэмпла
 # ──────────────────────────────────────────────────────────────────────────────
@@ -95,11 +106,13 @@ def _preprocess_aug(img: np.ndarray, dataset_type: str, config,
         "im2latex":    config.elastic_factor_im2latex,
         "synthetic":   config.elastic_factor_synthetic,
         "handwritten": config.elastic_factor_handwritten,
+        "unimer":      config.elastic_factor_unimer,
     }
     grid_factor_map = {
         "im2latex":    config.grid_aug_factor_im2latex,
         "synthetic":   config.grid_aug_factor_synthetic,
         "handwritten": config.grid_aug_factor_handwritten,
+        "unimer":      config.grid_aug_factor_unimer,
     }
 
     return apply_augmentations(
@@ -181,7 +194,7 @@ def main():
                         help="Сколько сэмплов на датасет (default: 10)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip", nargs="*", default=[],
-                        choices=["im2latex", "synthetic", "handwritten"],
+                        choices=["im2latex", "synthetic", "handwritten", "unimer"],
                         help="Какие датасеты пропустить")
     parser.add_argument("--profile", default="rtx4060_8gb")
     args = parser.parse_args()
@@ -193,7 +206,8 @@ def main():
     print(f"Grid aug:      prob={config.grid_aug_prob}  factors: "
           f"i={config.grid_aug_factor_im2latex} "
           f"s={config.grid_aug_factor_synthetic} "
-          f"h={config.grid_aug_factor_handwritten}")
+          f"h={config.grid_aug_factor_handwritten} "
+          f"u={config.grid_aug_factor_unimer}")
     print(f"Output:        {TEST_DIR}")
     print()
 
@@ -208,6 +222,10 @@ def main():
     if "handwritten" not in args.skip:
         process_dataset("handwritten",
                         _handwritten_samples(config, args.n, args.seed),
+                        config, args.seed)
+    if "unimer" not in args.skip:
+        process_dataset("unimer",
+                        _unimer_samples(config, args.n, args.seed),
                         config, args.seed)
 
     print("\nГотово.")

@@ -20,5 +20,12 @@ def get_max_length(epoch: int, total_epochs: int, schedule: list) -> int:
 
 
 def get_augment_strength(epoch: int, total_epochs: int, max_strength: float) -> float:
-    """Linear ramp-up of non-elastic augmentation intensity."""
-    return min(max_strength, max_strength * (epoch / max(total_epochs, 1)))
+    """Constant augmentation strength from epoch 0 (no ramp).
+
+    Раньше был линейный ramp от 0. Но на stage-1 это вводило аугментацию ПОСЛЕ
+    того как модель уже сошлась на чистых данных (эпоха 0 → strength 0): модель
+    садилась в острый "чистый" минимум, а последующий сдвиг распределения выбивал
+    её оттуда и ронял val (val_em пик на эпохе 1, затем монотонный спад). Константа
+    с эпохи 0 убирает сдвиг — модель сразу учит робастные признаки. epoch/
+    total_epochs оставлены в сигнатуре для совместимости вызова."""
+    return max_strength

@@ -21,9 +21,12 @@ data_synthetic/
 data_cache/
 unimer_download/
 new_dataset.md
+fonts/
 
 # Local testing and development
 test/
+test_renders/
+test_long_aug/
 notebooks/
 runs/
 overfit_images/

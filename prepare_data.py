@@ -57,6 +57,24 @@ def _list_im2latex(config: Config) -> list[dict]:
     return samples
 
 
+def _assign_synthetic_split(fname: str, val_ratio: float, test_ratio: float) -> str:
+    """Деттерминированное назначение split по hash(fname). Стабильно при
+    повторных запусках и при append-режиме generate_synthetic.
+
+    val_ratio + test_ratio = доля не-train, остальное train.
+    """
+    import hashlib
+    h = int(hashlib.md5(fname.encode("utf-8")).hexdigest()[:8], 16)
+    bucket = h % 10000   # 0..9999
+    val_cutoff  = int(val_ratio * 10000)
+    test_cutoff = val_cutoff + int(test_ratio * 10000)
+    if bucket < val_cutoff:
+        return "validate"
+    if bucket < test_cutoff:
+        return "test"
+    return "train"
+
+
 def _list_synthetic(config: Config) -> list[dict]:
     labels_path = os.path.join(config.synthetic_dir, "labels.json")
     if not os.path.exists(labels_path):
@@ -64,11 +82,13 @@ def _list_synthetic(config: Config) -> list[dict]:
         return []
     with open(labels_path, encoding="utf-8") as f:
         labels: dict[str, str] = json.load(f)
+    val_r = config.synthetic_val_ratio
+    test_r = config.synthetic_test_ratio
     return [
         {
             "image_path": os.path.join(config.synthetic_dir, "images", fname),
             "formula": latex,
-            "split": "train",
+            "split": _assign_synthetic_split(fname, val_r, test_r),
         }
         for fname, latex in labels.items()
     ]

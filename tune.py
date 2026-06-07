@@ -1,38 +1,35 @@
-"""Optuna-based hyperparameter search для stage 1 (im2latex pretrain).
+"""Optuna-based hyperparameter search для stage 1 (UniMER pretrain, markdown+LaTeX).
 
-Подбирает 6 гиперпараметров (lr, wd, dropout, label_smoothing, warmup_steps,
-grad_clip_norm) на ПОЛНОМ датасете. Минимизирует композитный objective
-(--metric composite, по умолчанию): устойчивый хвост val_loss + штраф за
-откат (rebound) + штраф за разрыв train/val − бонус за val_em. Подробности
-— в _compute_objective ниже. MedianPruner + явный divergence-prune убивают
+Подбирает 7 гиперпараметров: lr, wd, dropout, label_smoothing, warmup_steps,
+grad_clip_norm, augment_strength_max — на ПОЛНОМ датасете. Минимизирует
+composite objective (--metric composite, по умолчанию): устойчивый хвост
+val_loss + rebound-штрафы + разрыв train/val − бонус за val_em + штраф за
+val_cer (структурные ошибки). MedianPruner + явный divergence-prune убивают
 плохие трейлы досрочно.
 
 Использование:
-    # Полный большой tune (дефолт): 100 трейлов × 18 эпох, schedule_epochs=40.
-    # Параметры найденные тут напрямую переносятся в 40-эпохный train.py:
-    #  - lr подобран под cosine с горизонтом 40 эпох (schedule_epochs trick)
-    #  - warmup_steps в АБСОЛЮТНЫХ шагах — одно значение в трейле и реале
-    #  - curriculum в трейле привязан к schedule_epochs (см. apply_curriculum
-    #    в objective) → переходы на тех же эпохах что и в реальном прогоне
-    #  - остальные параметры horizon-independent
-    python tune.py --schedule-epochs 40 --study-name big_tune_5090_v1 \\
-                   --storage sqlite:///optuna_big.db
+    # Adaptive workflow: 15 трейлов × 3 эпохи, schedule_epochs=10. Если landscape
+    # мутный после 15 трейлов — расширяем до 30+. Параметры тренируются ровно
+    # под реальный 10-эпохный stage 1 (schedule_epochs совпадает с epochs_pretrain).
+    python tune.py --n-trials 15 --epochs 3 --schedule-epochs 10 \\
+                   --study-name stage1_v2_md_unisynth \\
+                   --storage sqlite:///optuna_stage1_v2.db
 
     # Resume после прерывания (SQLite сохраняет state). Трейл, прерванный
     # вручную через Ctrl+C, автоматически ставится обратно в очередь и при
     # следующем запуске прогоняется заново целиком — ручное прерывание не
     # «съедает» трейл из бюджета поиска (см. _requeue_interrupted_trial).
-    python tune.py --study-name big_tune_5090_v1 --storage sqlite:///optuna_big.db
+    python tune.py --study-name stage1_v2_md_unisynth --storage sqlite:///optuna_stage1_v2.db
 
     # Быстрый smoke-тест
-    python tune.py --n-trials 2 --epochs 2 --limit-batches 50
+    python tune.py --n-trials 2 --epochs 1 --limit-batches 50
 
 Кросс-платформенность: tune использует --profile rtx4060_8gb (батч и архитектура
 ноутбука) → найденные параметры подходят и для облака (RTX 5090) и для ноутбука.
 На Linux включить torch.compile в config или через --use-compile в train.py.
 
 Результаты пишутся в --output (по умолчанию checkpoints/tune_results.json):
-лучший трейл с готовой CLI-командой для train.py (все 6 параметров).
+лучший трейл с готовой CLI-командой для train.py (все 7 параметров).
 """
 
 from __future__ import annotations
@@ -70,23 +67,25 @@ from train import (
 # Что НЕ в search:
 #   batch_size / grad_accum_steps: упираются в VRAM, инженерный параметр.
 SEARCH_SPACE = {
-    "learning_rate":   {"low": 3e-5,  "high": 1.5e-3, "log": True},
-    "weight_decay":    {"low": 1e-5,  "high": 1e-1,   "log": True},
-    "dropout":         {"low": 0.05,  "high": 0.40,   "log": False},
-    "label_smoothing": {"low": 0.0,   "high": 0.15,   "log": False},
-    "warmup_steps":    {"low": 1500,  "high": 20000,  "log": True},
-    "grad_clip_norm":  {"low": 0.3,   "high": 2.0,    "log": True},
+    "learning_rate":        {"low": 1e-5,  "high": 1.5e-3, "log": True},
+    "weight_decay":         {"low": 1e-5,  "high": 1e-1,   "log": True},
+    "dropout":              {"low": 0.05,  "high": 0.40,   "log": False},
+    "label_smoothing":      {"low": 0.0,   "high": 0.15,   "log": False},
+    "warmup_steps":         {"low": 2000,  "high": 35000,  "log": True},
+    "grad_clip_norm":       {"low": 0.3,   "high": 2.0,    "log": True},
+    "augment_strength_max": {"low": 0.2,   "high": 0.8,    "log": False},
 }
 
 
 def _sample_params(trial: optuna.Trial) -> dict[str, Any]:
     return {
-        "learning_rate":   trial.suggest_float("learning_rate",   3e-5, 1.5e-3, log=True),
-        "weight_decay":    trial.suggest_float("weight_decay",    1e-5, 1e-1,   log=True),
-        "dropout":         trial.suggest_float("dropout",         0.05, 0.40),
-        "label_smoothing": trial.suggest_float("label_smoothing", 0.0,  0.15),
-        "warmup_steps":    trial.suggest_int(  "warmup_steps",    1500, 20000,  log=True),
-        "grad_clip_norm":  trial.suggest_float("grad_clip_norm",  0.3,  2.0,    log=True),
+        "learning_rate":        trial.suggest_float("learning_rate",        1e-5, 1.5e-3, log=True),
+        "weight_decay":         trial.suggest_float("weight_decay",         1e-5, 1e-1,   log=True),
+        "dropout":              trial.suggest_float("dropout",              0.05, 0.40),
+        "label_smoothing":      trial.suggest_float("label_smoothing",      0.0,  0.15),
+        "warmup_steps":         trial.suggest_int(  "warmup_steps",         2000, 35000,  log=True),
+        "grad_clip_norm":       trial.suggest_float("grad_clip_norm",       0.3,  2.0,    log=True),
+        "augment_strength_max": trial.suggest_float("augment_strength_max", 0.2,  0.8),
     }
 
 
@@ -95,11 +94,14 @@ OBJ_REBOUND_VAL   = 1.0    # штраф: насколько val_loss откат�
 OBJ_REBOUND_TRAIN = 0.5    # штраф: то же для train_loss (нестабильность оптимизации)
 OBJ_GAP           = 0.3    # штраф за разрыв train/val (переобучение)
 OBJ_EM            = 1.5    # бонус за val_em (EM ∈ [0,1], выше — лучше → вычитается)
+OBJ_CER           = 0.8    # штраф за CER (он ∈ [0,1], низкий — лучше). Прицельно
+                           # бьёт по структурным ошибкам (потерянный кусок выражения =
+                           # много неверных символов подряд), не дискретно как EM.
 
 # Divergence-prune: независимо от MedianPruner убиваем трейл, который
 # расходится САМ В СЕБЕ — val_loss поднялся выше ratio× своего минимума.
 DIVERGENCE_RATIO         = 1.3
-DIVERGENCE_WARMUP_EPOCHS = 3   # первые N эпох не проверяем (warmup может занимать ~2 эпохи)
+DIVERGENCE_WARMUP_EPOCHS = 1   # на 3-эпохных трейлах прунить после эпохи 1 если уже хуже
 
 
 def _tail_mean(xs: list[float], k: int = TAIL_EPOCHS) -> float:
@@ -113,9 +115,14 @@ def _rebound(xs: list[float]) -> float:
 
 
 def _compute_objective(metric: str, train_losses: list[float],
-                       val_losses: list[float], val_ems: list[float]) -> float:
+                       val_losses: list[float], val_ems: list[float],
+                       val_cers: list[float] | None = None) -> float:
     """Метрика для Optuna (всегда минимизируется). Может считаться на
-    частичной истории — для per-epoch trial.report() и pruning'а."""
+    частичной истории — для per-epoch trial.report() и pruning'а.
+
+    val_cers — опционально (для backward compat: если None, штраф CER не
+    применяется и composite ведёт себя как раньше).
+    """
     if metric == "val_loss":
         return _tail_mean(val_losses)
     if metric == "val_em":
@@ -124,12 +131,14 @@ def _compute_objective(metric: str, train_losses: list[float],
     tail_val   = _tail_mean(val_losses)
     tail_train = _tail_mean(train_losses)
     tail_em    = _tail_mean(val_ems)
+    tail_cer   = _tail_mean(val_cers) if val_cers else 0.0
     return (
         tail_val
         + OBJ_REBOUND_VAL   * _rebound(val_losses)
         + OBJ_REBOUND_TRAIN * _rebound(train_losses)
         + OBJ_GAP           * max(0.0, tail_val - tail_train)
         - OBJ_EM            * tail_em
+        + OBJ_CER           * tail_cer
     )
 
 
@@ -236,6 +245,7 @@ def make_objective(args, base_overrides: dict, tokenizer: LaTeXTokenizer, device
         train_losses: list[float] = []
         val_losses:   list[float] = []
         val_ems:      list[float] = []
+        val_cers:     list[float] = []
         val_accs:     list[float] = []
 
         # КРИТИЧНО для трансфера параметров: curriculum привязан к schedule_epochs
@@ -264,7 +274,7 @@ def make_objective(args, base_overrides: dict, tokenizer: LaTeXTokenizer, device
             # риск OOM на длинных val-батчах. Зеркалит train.py.
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            val_loss, val_acc, val_em = validate(
+            val_loss, val_acc, val_em, val_cer = validate(
                 model, val_loader, criterion, tokenizer, device,
                 use_amp=use_amp, amp_dtype=amp_dtype,
                 n_em_batches=args.n_em_batches,
@@ -283,16 +293,18 @@ def make_objective(args, base_overrides: dict, tokenizer: LaTeXTokenizer, device
             train_losses.append(train_loss)
             val_losses.append(val_loss)
             val_ems.append(val_em)
+            val_cers.append(val_cer)
             val_accs.append(val_acc)
 
             # Running objective — на частичной истории. MedianPruner
             # сравнивает именно его между трейлами на одной эпохе.
             metric_value = _compute_objective(metric_name, train_losses,
-                                              val_losses, val_ems)
+                                              val_losses, val_ems, val_cers)
 
             print(f"  ep {epoch+1}/{args.epochs} | "
                   f"train_loss={train_loss:.4f} "
-                  f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} val_em={val_em:.3f} "
+                  f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} "
+                  f"val_em={val_em:.3f} val_cer={val_cer:.3f} "
                   f"| obj={metric_value:.4f} ({dt:.1f}s)")
 
             # Divergence-prune: трейл расходится сам в себе (откат от min).
@@ -312,9 +324,11 @@ def make_objective(args, base_overrides: dict, tokenizer: LaTeXTokenizer, device
         trial.set_user_attr("train_losses", [round(x, 4) for x in train_losses])
         trial.set_user_attr("val_losses",   [round(x, 4) for x in val_losses])
         trial.set_user_attr("val_ems",      [round(x, 4) for x in val_ems])
+        trial.set_user_attr("val_cers",     [round(x, 4) for x in val_cers])
         trial.set_user_attr("val_accs",     [round(x, 4) for x in val_accs])
         trial.set_user_attr("tail_val_loss",  round(_tail_mean(val_losses), 4))
         trial.set_user_attr("tail_val_em",    round(_tail_mean(val_ems), 4))
+        trial.set_user_attr("tail_val_cer",   round(_tail_mean(val_cers), 4))
         trial.set_user_attr("rebound_val",    round(_rebound(val_losses), 4))
         trial.set_user_attr("rebound_train",  round(_rebound(train_losses), 4))
 
@@ -331,7 +345,7 @@ def make_objective(args, base_overrides: dict, tokenizer: LaTeXTokenizer, device
             )
             trial.set_user_attr("checkpoint_path", ckpt_path)
 
-        return _compute_objective(metric_name, train_losses, val_losses, val_ems)
+        return _compute_objective(metric_name, train_losses, val_losses, val_ems, val_cers)
 
     return objective
 
@@ -416,6 +430,7 @@ def _trial_resume_cmd(trial, profile: str, schedule_epochs: int,
         f" --label-smoothing {p['label_smoothing']:.4g}"
         f" --warmup-steps {int(p['warmup_steps'])}"
         f" --grad-clip-norm {p['grad_clip_norm']:.4g}"
+        f" --augment-strength-max {p['augment_strength_max']:.4g}"
     )
 
 
@@ -452,8 +467,8 @@ def _save_results(study: optuna.Study, args, output_path: str) -> None:
 
     if completed:
         best = study.best_trial
-        # Готовая команда для train.py: ВСЕ 6 гиперпараметров через CLI.
-        # train.py теперь принимает все шесть через флаги, не нужно править config.
+        # Готовая команда для train.py: ВСЕ 7 гиперпараметров через CLI.
+        # train.py принимает все семь через флаги, не нужно править config.
         p = best.params
         cmd = (
             f"python train.py --profile {args.profile}"
@@ -463,6 +478,7 @@ def _save_results(study: optuna.Study, args, output_path: str) -> None:
             f" --label-smoothing {p['label_smoothing']:.4g}"
             f" --warmup-steps {int(p['warmup_steps'])}"
             f" --grad-clip-norm {p['grad_clip_norm']:.4g}"
+            f" --augment-strength-max {p['augment_strength_max']:.4g}"
         )
         best_block = {
             "number":      best.number,
@@ -523,16 +539,18 @@ def _requeue_interrupted_trial(study: optuna.Study) -> None:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", default="rtx4060_8gb")
-    parser.add_argument("--n-trials", type=int, default=50,
-                        help="Сколько трейлов.")
-    parser.add_argument("--epochs", type=int, default=18,
-                        help="Эпох в одном трейле. 18 эпох при schedule-epochs=40 "
-                             "покрывают оба curriculum-перехода (200→280 на epoch 6, "
-                             "280→350 на epoch 12) — критично для отсева LR, "
-                             "которые ломаются на сложных данных. 15 минимум, "
-                             "20 даёт чуть больше хвоста на max_length=350.")
-    parser.add_argument("--schedule-epochs", type=int, default=40,
-                        help="Горизонт LR-scheduler в эпохах")
+    parser.add_argument("--n-trials", type=int, default=15,
+                        help="Сколько трейлов. Adaptive workflow: старт 15, "
+                             "после анализа landscape — расширение до 30+ если нужно.")
+    parser.add_argument("--epochs", type=int, default=3,
+                        help="Эпох в одном трейле. Для нового pipeline (markdown+LaTeX, "
+                             "constant aug с ep0, curriculum отключён в stage 1) — за 3 "
+                             "эпохи паттерн plateau/divergence/rebound уже различим. "
+                             "Раньше было 18 под старый ramp+curriculum сетап im2latex.")
+    parser.add_argument("--schedule-epochs", type=int, default=10,
+                        help="Горизонт LR-scheduler в эпохах. Совпадает с реальным "
+                             "epochs_pretrain=10 — параметры найденные тут переносятся "
+                             "напрямую без horizon-mismatch.")
     parser.add_argument("--n-em-batches", type=int, default=16,
                         help="Сколько val-батчей идёт в EM-метрику внутри трейла. "
                              "При val_batch_size=96 это ~1536 примеров — достаточно "
@@ -605,10 +623,8 @@ def main():
     print(f"Vocab size: {tokenizer.vocab_size}")
 
     pruner = optuna.pruners.MedianPruner(
-        n_startup_trials=10,  # на 6-dim search нужно больше "якорей" для медианы
-        n_warmup_steps=5,     # не прунить до epoch 6 — warmup может занимать ~2-3 эпохи
-                              # при больших warmup_steps, плюс не убивать трейл до того
-                              # как он увидит первый curriculum-переход (epoch 6 при schedule=40)
+        n_startup_trials=8,   # 7-dim search: 8 якорей для приличной медианы
+        n_warmup_steps=1,     # 3-эпохные трейлы: даём 1 эпоху warmup'а, затем прунить если медианы хуже
     )
     sampler = optuna.samplers.TPESampler(seed=args.seed, multivariate=True)
 

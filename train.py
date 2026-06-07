@@ -16,7 +16,7 @@ from config import load_config
 from data.dataset import build_multi_dataloaders
 from data.tokenizer import LaTeXTokenizer, PAD_ID, SOS_ID, EOS_ID
 from model.model import Notes2LaTeX, count_parameters
-from utils.metrics import token_accuracy, exact_match
+from utils.metrics import token_accuracy, exact_match, character_error_rate
 from utils.schedules import (
     get_augment_strength, get_elastic_params, get_max_length,
 )
@@ -109,11 +109,16 @@ def _compile_model(model, config):
 
 def _make_checkpoint(stage, stage_name, epoch, model, optimizer, scheduler, scaler,
                      best_val_loss, epochs_no_improve, history_path, vocab_size,
-                     val_loss, val_acc, val_em, interrupted=False) -> dict:
+                     val_loss, val_acc, val_em, interrupted=False,
+                     val_cer: float = float("nan"),
+                     score: float = float("nan"),
+                     best_score: float = float("inf")) -> dict:
     """Полный снимок состояния для resume — сохраняется в best/last/interrupt.
 
     `epoch`: для last/best это завершённая эпоха (resume стартует с epoch+1),
     для interrupt — эпоха в процессе (resume перезапускает её целиком).
+    `best_score` восстанавливается при resume — patience и best-чекпоинт
+    завязаны на composite score, поэтому он часть resume state.
     """
     return {
         "stage": stage,
@@ -125,11 +130,14 @@ def _make_checkpoint(stage, stage_name, epoch, model, optimizer, scheduler, scal
         "scheduler_state_dict": scheduler.state_dict(),
         "scaler_state_dict": scaler.state_dict(),
         "best_val_loss": best_val_loss,
+        "best_score": best_score,
         "epochs_no_improve": epochs_no_improve,
         "history_path": history_path,
         "val_loss": val_loss,
         "val_acc": val_acc,
         "val_em": val_em,
+        "val_cer": val_cer,
+        "score": score,
         "vocab_size": vocab_size,
     }
 
@@ -322,6 +330,17 @@ def train_one_epoch(model, loader, optimizer, scheduler, scaler, criterion, toke
         print(f"  [profile] data_wait={data_wait:.1f}s compute={compute:.1f}s "
               f"→ {100 * data_wait / total:.0f}% waiting on data loader")
 
+    # VRAM diagnostic: peak реальное использование (НЕ reserved pool).
+    # nvidia-smi показывает reserved (cached) — он всегда выше. На Windows если
+    # сюда попадает >device_total → fallback в shared memory (system RAM через
+    # PCIe) → 10-100× замедление. Если max_alloc < device_total → всё OK.
+    if torch.cuda.is_available():
+        max_alloc = torch.cuda.max_memory_allocated() / 1024**3
+        device_total = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        print(f"  [vram] peak_allocated={max_alloc:.2f} GB / device={device_total:.2f} GB "
+              f"({100 * max_alloc / device_total:.0f}% used)")
+        torch.cuda.reset_peak_memory_stats()
+
     return sum(losses) / len(losses), sum(accs) / len(accs)
 
 
@@ -361,8 +380,26 @@ def validate(model, loader, criterion, tokenizer, device,
         if limit_batches and batch_idx + 1 >= limit_batches:
             break
 
-    em = exact_match(em_predictions, em_references) if em_predictions else 0.0
-    return sum(losses) / len(losses), sum(accs) / len(accs), em
+    em  = exact_match(em_predictions, em_references)          if em_predictions else 0.0
+    cer = character_error_rate(em_predictions, em_references) if em_predictions else 1.0
+    return sum(losses) / len(losses), sum(accs) / len(accs), em, cer
+
+
+def composite_score(val_loss: float, val_em: float, val_cer: float) -> float:
+    """Композитная метрика для best-чекпоинта и early stopping.
+
+    Lower is better. Совмещает три сигнала с проверенными в плане весами:
+      - val_loss        (primary)   — основная цель оптимизации
+      - val_em  × 0.5   (бонус)     — поощряет точные совпадения
+      - val_cer × 0.8   (штраф)     — наказывает структурные ошибки (потерянные
+                                       куски выражения, сломанный LaTeX),
+                                       не дискретно как EM
+
+    На типичных диапазонах (val_loss≈0.09, val_em≈0.62, val_cer≈0.10) score≈-0.14;
+    прирост val_em на 0.03 двигает score на -0.015 — сопоставимо с типичным шагом
+    val_loss, EM и loss реально борются за решение, не одно доминирует.
+    """
+    return val_loss - 0.5 * val_em + 0.8 * val_cer
 
 
 def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype,
@@ -403,8 +440,11 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
           f"(accum={accum_steps}, effective_batch={config.batch_size * accum_steps}, "
           f"lr_base={base_lr:.2e})")
 
-    ckpt_path = os.path.join(config.checkpoint_dir, f"best_{stage_name}.pth")
-    last_path = os.path.join(config.checkpoint_dir, f"last_{stage_name}.pth")
+    ckpt_path      = os.path.join(config.checkpoint_dir, f"best_{stage_name}.pth")
+    last_path      = os.path.join(config.checkpoint_dir, f"last_{stage_name}.pth")
+    # Backup чекпоинт по чистому val_loss — на случай если composite_score
+    # уведёт в плохое решение (например, шумный пик EM на ранней эпохе).
+    best_loss_path = os.path.join(config.checkpoint_dir, f"best_loss_{stage_name}.pth")
 
     # --- Resume: optimizer/scheduler/scaler + счётчики early stopping ---
     reset_schedule = getattr(args, "reset_schedule", False)
@@ -420,18 +460,22 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
         if resume_state.get("scaler_state_dict") is not None:
             scaler.load_state_dict(resume_state["scaler_state_dict"])
         best_val_loss     = resume_state.get("best_val_loss", float("inf"))
+        best_score        = resume_state.get("best_score", float("inf"))
         epochs_no_improve = resume_state.get("epochs_no_improve", 0)
         # interrupt сохранён посреди эпохи → перезапускаем её целиком.
         # last/best сохранены на границе эпохи → стартуем со следующей.
         start_epoch = (resume_state["epoch"] if resume_state.get("interrupted")
                        else resume_state["epoch"] + 1)
+        bs_str = f"{best_score:.4f}" if best_score != float("inf") else "n/a"
         print(f"  RESUME: start_epoch={start_epoch + 1}/{epochs} "
-              f"best_val_loss={best_val_loss:.4f} epochs_no_improve={epochs_no_improve}")
+              f"best_score={bs_str} best_val_loss={best_val_loss:.4f} "
+              f"epochs_no_improve={epochs_no_improve}")
     else:
         if resume_state is not None:
             print("  WARNING: чекпоинт без optimizer_state — weights-only resume, "
                   "обучение стартует с epoch 1")
         best_val_loss     = float("inf")
+        best_score        = float("inf")
         epochs_no_improve = 0
         start_epoch       = 0
 
@@ -507,13 +551,14 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-            val_loss, val_acc, val_em = validate(
+            val_loss, val_acc, val_em, val_cer = validate(
                 model, val_loader, criterion, tokenizer, device,
                 use_amp=use_amp, amp_dtype=amp_dtype,
                 n_em_batches=args.n_em_batches,
                 limit_batches=args.val_limit_batches,
                 greedy_max_len=config.beam_max_len,
             )
+            score = composite_score(val_loss, val_em, val_cer)
 
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -521,8 +566,9 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
             dt = time.time() - t0
             print(f"\nEpoch {epoch + 1} | "
                   f"train_loss={train_loss:.4f} train_acc={train_acc:.3f} | "
-                  f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} val_em={val_em:.3f} | "
-                  f"{dt:.1f}s")
+                  f"val_loss={val_loss:.4f} val_acc={val_acc:.3f} "
+                  f"val_em={val_em:.3f} val_cer={val_cer:.3f} | "
+                  f"score={score:.4f} | {dt:.1f}s")
 
             history["epochs"].append({
                 "epoch": epoch,
@@ -531,40 +577,52 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
                 "val_loss":   val_loss,
                 "val_acc":    val_acc,
                 "val_em":     val_em,
+                "val_cer":    val_cer,
+                "score":      score,
                 "lr_end":     scheduler.get_last_lr()[0],
                 "curriculum": curriculum,
                 "time_seconds": dt,
             })
             _save_history(history, history_path)
 
-            # Счётчик early stopping обновляем ДО сохранения чекпоинтов,
-            # чтобы last_*.pth нёс актуальный epochs_no_improve.
-            is_best = val_loss < best_val_loss
-            if is_best:
-                best_val_loss = val_loss
+            # Best-выбор по composite score (балансирует loss, EM, CER —
+            # CER прицельно бьёт по структурным ошибкам). Backup best_loss_*.pth
+            # сохраняется отдельно по чистому val_loss как страховка.
+            # Patience-counter завязан на composite, не на loss, — это раньше
+            # ловит EM-плато при медленно падающем loss.
+            is_best_score = score < best_score
+            is_best_loss  = val_loss < best_val_loss
+            if is_best_score:
+                best_score = score
                 epochs_no_improve = 0
             else:
                 epochs_no_improve += 1
+            if is_best_loss:
+                best_val_loss = val_loss
 
             ckpt = _make_checkpoint(
                 stage, stage_name, epoch, model, optimizer, scheduler, scaler,
                 best_val_loss, epochs_no_improve, history_path, tokenizer.vocab_size,
                 val_loss, val_acc, val_em, interrupted=False,
+                val_cer=val_cer, score=score, best_score=best_score,
             )
             # last_*.pth — каждую эпоху на границе. Чистая точка resume "продолжить".
             torch.save(ckpt, last_path)
 
-            if is_best:
+            if is_best_score:
                 torch.save(ckpt, ckpt_path)
-                print(f"  → saved best to {ckpt_path}  (last → {last_path})")
+                print(f"  → saved best (by score) to {ckpt_path}  (last → {last_path})")
             else:
                 print(f"  saved last → {last_path}  | "
                       f"no improvement {epochs_no_improve}/{config.patience} "
-                      f"(best val_loss={best_val_loss:.4f})")
-                if epochs_no_improve >= config.patience:
-                    print(f"\nEarly stopping: val_loss не улучшался {config.patience} эпох. "
-                          f"Лучший val_loss={best_val_loss:.4f}")
-                    break
+                      f"(best score={best_score:.4f})")
+            if is_best_loss:
+                torch.save(ckpt, best_loss_path)
+                print(f"  → also saved best_loss → {best_loss_path} (val_loss={best_val_loss:.4f})")
+            if not is_best_score and epochs_no_improve >= config.patience:
+                print(f"\nEarly stopping: score не улучшался {config.patience} эпох. "
+                      f"Лучший score={best_score:.4f} (val_loss={best_val_loss:.4f})")
+                break
     except KeyboardInterrupt:
         # Graceful shutdown: сохраняем текущее состояние (НЕ best_*.pth, чтобы
         # не затереть лучший чекпоинт) и пробрасываем исключение наверх.
@@ -577,6 +635,7 @@ def run_stage(model, config, args, tokenizer, device, scaler, use_amp, amp_dtype
                 stage, stage_name, epoch, model, optimizer, scheduler, scaler,
                 best_val_loss, epochs_no_improve, history_path, tokenizer.vocab_size,
                 float("nan"), float("nan"), float("nan"), interrupted=True,
+                val_cer=float("nan"), score=float("nan"), best_score=best_score,
             ),
             interrupt_path,
         )
@@ -598,12 +657,29 @@ def _finalize_history(history: dict, path: str) -> None:
     """Добавляет финальный summary (best epoch, total time) и сохраняет."""
     epochs = history["epochs"]
     if epochs:
-        best_idx = min(range(len(epochs)), key=lambda i: epochs[i]["val_loss"])
+        # Best по composite score (то же, что выбирает чекпоинт во время train'а).
+        # Старые истории без поля "score" — fallback на val_loss.
+        if all("score" in e for e in epochs):
+            best_idx = min(range(len(epochs)), key=lambda i: epochs[i]["score"])
+        else:
+            best_idx = min(range(len(epochs)), key=lambda i: epochs[i]["val_loss"])
+        be = epochs[best_idx]
         history["best"] = {
-            "epoch":    epochs[best_idx]["epoch"],
-            "val_loss": epochs[best_idx]["val_loss"],
-            "val_acc":  epochs[best_idx]["val_acc"],
-            "val_em":   epochs[best_idx]["val_em"],
+            "epoch":    be["epoch"],
+            "val_loss": be["val_loss"],
+            "val_acc":  be["val_acc"],
+            "val_em":   be["val_em"],
+            "val_cer":  be.get("val_cer", float("nan")),
+            "score":    be.get("score",   float("nan")),
+        }
+        # Также best_by_loss — для сравнения и отчётности.
+        best_loss_idx = min(range(len(epochs)), key=lambda i: epochs[i]["val_loss"])
+        bl = epochs[best_loss_idx]
+        history["best_by_loss"] = {
+            "epoch":    bl["epoch"],
+            "val_loss": bl["val_loss"],
+            "val_em":   bl["val_em"],
+            "val_cer":  bl.get("val_cer", float("nan")),
         }
         history["total_time_seconds"] = sum(e["time_seconds"] for e in epochs)
         history["n_epochs_done"] = len(epochs)
@@ -621,8 +697,15 @@ def _print_run_summary(history: dict) -> None:
     print(f"{'─' * 60}")
     print(f"  lr={h['lr']:.2e}  wd={h['weight_decay']:g}  "
           f"dropout={h['dropout']:g}  label_smoothing={h['label_smoothing']:g}")
-    print(f"  Best epoch {b['epoch'] + 1}: "
-          f"val_loss={b['val_loss']:.4f}  val_acc={b['val_acc']:.3f}  val_em={b['val_em']:.3f}")
+    print(f"  Best (by score) epoch {b['epoch'] + 1}: "
+          f"val_loss={b['val_loss']:.4f}  val_acc={b['val_acc']:.3f}  "
+          f"val_em={b['val_em']:.3f}  val_cer={b.get('val_cer', float('nan')):.3f}  "
+          f"score={b.get('score', float('nan')):.4f}")
+    if "best_by_loss" in history and history["best_by_loss"]["epoch"] != b["epoch"]:
+        bl = history["best_by_loss"]
+        print(f"  Best (by val_loss) epoch {bl['epoch'] + 1}: "
+              f"val_loss={bl['val_loss']:.4f}  val_em={bl['val_em']:.3f}  "
+              f"val_cer={bl.get('val_cer', float('nan')):.3f}")
     print(f"  Total time: {history['total_time_seconds']:.0f}s "
           f"({history['n_epochs_done']} epochs)")
     print(f"  Compare:    python runs.py")
@@ -654,12 +737,17 @@ def main():
                         help="Override config.n_em_batches (20 по дефолту). "
                              "Сколько val-батчей идёт в EM (greedy decode).")
     parser.add_argument("--tokenizer", default="data_cache/tokenizer.json")
-    parser.add_argument("--log-every", type=int, default=500)
+    parser.add_argument("--log-every", type=int, default=2000)
     parser.add_argument("--warmup-steps", type=int, default=None,
                         help="override config.warmup_steps (useful for debug runs)")
     parser.add_argument("--grad-clip-norm", type=float, default=None,
                         help="override config.grad_clip_norm. Tune подбирает 0.3-2.0, "
                              "против дивергенции на curriculum-переходах.")
+    parser.add_argument("--augment-strength-max", type=float, default=None,
+                        help="override config.augment_strength_max (max strength для "
+                             "non-elastic curriculum: dilate/erode, noise, blur, affine). "
+                             "Tune подбирает 0.2-0.8. Применяется константой с эпохи 0 "
+                             "(см. utils/schedules.py: get_augment_strength).")
     parser.add_argument("--use-compile", action=argparse.BooleanOptionalAction, default=None,
                         help="override config.use_compile. Используй --use-compile на "
                              "Linux/сервере, --no-use-compile на Windows/ноутбуке.")
@@ -728,6 +816,8 @@ def main():
         overrides["warmup_steps"] = args.warmup_steps
     if args.grad_clip_norm is not None:
         overrides["grad_clip_norm"] = args.grad_clip_norm
+    if args.augment_strength_max is not None:
+        overrides["augment_strength_max"] = args.augment_strength_max
     if args.use_compile is not None:
         overrides["use_compile"] = args.use_compile
     if args.compile_mode is not None:

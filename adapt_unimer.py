@@ -177,7 +177,7 @@ def main():
                         help="Папка со скачанным UniMER (содержит UniMER-1M/, UniMER-Test/)")
     parser.add_argument("--dst", default="data_raw/unimer",
                         help="Куда писать адаптированный датасет")
-    parser.add_argument("--target-n", type=int, default=500000,
+    parser.add_argument("--target-n", type=int, default=1000000,
                         help="Размер выборки из UniMER-1M (train+val). "
                              "200000 для быстрой итерации, 500000 для серьёзного прогона.")
     parser.add_argument("--val-ratio", type=float, default=0.03,
@@ -214,11 +214,15 @@ def main():
     # UniMER-1M и UniMER-Test — оба нумеруются с 0000000) и копируем.
     print(f"\nКопирование {len(samples)} картинок в {images_dst} "
           f"({args.copy_workers} потоков)...")
+    # UniMER хранит формулы как голые LaTeX-выражения. Оборачиваем в $$...$$
+    # для унификации с synthetic (markdown+LaTeX lite формат), чтобы модель
+    # на stage 1 училась выводить display-math обёртку и не путалась в режимах
+    # при появлении смешанного контента на stage 2.
     labels: dict[str, dict] = {}
     copy_tasks: list[tuple[Path, Path]] = []
     for i, (src_path, formula, split, source) in enumerate(samples):
         new_name = f"{i:07d}.png"
-        labels[new_name] = {"formula": formula, "split": split, "source": source}
+        labels[new_name] = {"formula": f"$${formula}$$", "split": split, "source": source}
         copy_tasks.append((src_path, images_dst / new_name))
 
     with ThreadPoolExecutor(max_workers=args.copy_workers) as pool:

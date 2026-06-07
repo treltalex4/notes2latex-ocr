@@ -154,8 +154,9 @@ def apply_augmentations(
     brightness_limit: float = 0.2,
     contrast_limit: float = 0.2,
     affine_prob: float = 0.3,
-    affine_rotate_deg: float = 2.0,
-    affine_scale_pct: float = 0.05,
+    affine_rotate_deg: float = 0.0,
+    affine_shear_deg: float = 5.0,
+    affine_scale_range: tuple[float, float] = (0.93, 1.0),
     grid_cell_range: tuple[int, int] = (20, 50),
     grid_intensity_range: tuple[int, int] = (160, 220),
     grid_jitter: float = 0.04,
@@ -205,7 +206,7 @@ def apply_augmentations(
 
     # Расфокус.
     if random.random() < blur_prob * strength:
-        k = random.choice([3, 5])
+        k = random.choice([3])
         img = cv2.GaussianBlur(img, (k, k), 0)
 
     # Яркость и контраст.
@@ -216,11 +217,18 @@ def apply_augmentations(
             p=1.0,
         )(image=img)["image"]
 
-    # Лёгкий наклон и масштаб (белый фон при заполнении).
-    if random.random() < affine_prob * strength:
+    # Affine: shear-X (имитация наклона страницы, безопасна для широких формул) +
+    # scale-down (только уменьшение, без растяжения за пределы кадра) +
+    # опциональный rotate (по умолчанию 0 — rotation клипует углы в 128×2800).
+    rot   = abs(affine_rotate_deg)
+    shear = abs(affine_shear_deg)
+    s_lo, s_hi = affine_scale_range
+    has_any = (rot > 0) or (shear > 0) or (s_lo != 1.0) or (s_hi != 1.0)
+    if has_any and random.random() < affine_prob * strength:
         img = A.Affine(
-            rotate=(-affine_rotate_deg, affine_rotate_deg),
-            scale=(1.0 - affine_scale_pct, 1.0 + affine_scale_pct),
+            rotate=(-rot, rot) if rot > 0 else 0.0,
+            shear={"x": (-shear, shear), "y": 0.0} if shear > 0 else None,
+            scale=(s_lo, s_hi),
             fill=PAD_VALUE,
             p=1.0,
         )(image=img)["image"]

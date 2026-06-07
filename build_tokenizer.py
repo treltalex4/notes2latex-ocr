@@ -39,7 +39,7 @@ def main() -> None:
     parser.add_argument(
         "--datasets", nargs="+",
         choices=["im2latex", "synthetic", "handwritten", "unimer"],
-        default=["im2latex", "synthetic"],
+        default=["unimer"],
         help="Datasets to include in the vocabulary.",
     )
     parser.add_argument(
